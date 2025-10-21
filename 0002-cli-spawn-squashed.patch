@@ -1,0 +1,96 @@
+From c586085f5050a7185d06f41be864f22d670720a0 Mon Sep 17 00:00:00 2001
+From: Patch Bot <devnull@example.com>
+Date: Tue, 21 Oct 2025 04:12:17 +0000
+Subject: [PATCH] feat: CLI spawn location (--spawn), accepts 'idx:N' or
+ 'x,y[,yaw]'; bridge uses resolve_spawn with safe fallback
+
+---
+ integration/carla_bridge.py | 14 ++++++++++++--
+ integration/main_agent.py   | 11 +++++++++--
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/integration/carla_bridge.py b/integration/carla_bridge.py
+index a603e61..8039cc3 100644
+--- a/integration/carla_bridge.py
++++ b/integration/carla_bridge.py
+@@ -7,6 +7,7 @@ except Exception:
+     carla = None
+ 
+ from core.types import EgoState
++from integration.spawn_utils import resolve_spawn
+ 
+ @dataclass
+ class BridgeConfig:
+@@ -14,6 +15,7 @@ class BridgeConfig:
+     port: int = 2000
+     town: str | None = None
+     tm_port: int = 8000
++    spawn_spec: str | None = None
+     fixed_delta: float = 0.05
+ 
+ class CarlaBridge:
+@@ -51,8 +53,16 @@ class CarlaBridge:
+             self.ego = actors[0]
+             return
+         bp = self.world.get_blueprint_library().filter("vehicle.*model3")[0]
+-        spawn = self.map.get_spawn_points()[0]
+-        self.ego = self.world.try_spawn_actor(bp, spawn)
++        spawn_tf = None
++        if self.cfg.spawn_spec:
++            try:
++                tf = resolve_spawn(self.world, self.cfg.spawn_spec)
++                spawn_tf = tf
++            except Exception:
++                spawn_tf = None
++        if spawn_tf is None:
++            spawn_tf = self.map.get_spawn_points()[0]
++        self.ego = self.world.try_spawn_actor(bp, spawn_tf)
+         if self.ego is None:
+             raise RuntimeError("Failed to spawn ego")
+ 
+diff --git a/integration/main_agent.py b/integration/main_agent.py
+index 2e2a892..52d63dd 100644
+--- a/integration/main_agent.py
++++ b/integration/main_agent.py
+@@ -86,6 +86,7 @@ def _gather_others(world, ego_actor, world_map, radius: float = 120.0):
+ 
+ # ---------- main loop ----------
+ def run_agent(seconds: float = 60.0,
++              spawn_spec: str | None = None,
+               host: str = "127.0.0.1",
+               port: int = 2000,
+               town: str | None = None,
+@@ -111,7 +112,7 @@ def run_agent(seconds: float = 60.0,
+     preset = get_preset(driving_style)
+     apply_cost_weights(preset.cost_weights)
+ 
+-    cfg = BridgeConfig(host=host, port=port, town=town)
++    cfg = BridgeConfig(host=host, port=port, town=town, spawn_spec=spawn_spec)
+     bridge = CarlaBridge(cfg)
+     bridge.connect()
+ 
+@@ -283,6 +284,7 @@ def run_agent(seconds: float = 60.0,
+ 
+ def main():
+     p = argparse.ArgumentParser()
++    p.add_argument("--spawn", help='스폰 위치 지정: "idx:12" 또는 "xy:x,y[,yaw]"', default=None)
+     p.add_argument("--host", default="127.0.0.1")
+     p.add_argument("--port", type=int, default=2000)
+     p.add_argument("--town", default=None)
+@@ -303,7 +305,12 @@ def main():
+     p.add_argument("--draw_lattice_debug", action="store_true")
+     a = p.parse_args()
+ 
+-    run_agent(seconds=a.seconds, host=a.host, port=a.port, town=a.town,
++    # 사용자가 'x,y' 형태로 주면 'xy:x,y'로 보정
++    spawn_spec = a.spawn
++    if spawn_spec and (':' not in spawn_spec):
++        spawn_spec = f"xy:{spawn_spec}"
++
++    run_agent(seconds=a.seconds, spawn_spec=spawn_spec, host=a.host, port=a.port, town=a.town,
+               spectator_follow=a.spectator_follow, log_every=a.log_every,
+               driving_style=a.driving_style, passive_clock=a.passive_clock,
+               follow_toggle_stdin=a.follow_toggle_stdin,
+-- 
+2.39.2
+
