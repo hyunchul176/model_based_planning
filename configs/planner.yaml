@@ -1,0 +1,20 @@
+ds: 1.0
+T: 3.0
+Ns: 8
+Nd: 7
+d_max: 3.5
+v_des: 12.0
+a_lat_max: 2.5
+kappa_max: 0.25
+weights:
+  w_smooth: 1.0
+  w_kappa: 1.5
+  w_progress: -1.0
+  w_lateral: 0.2
+# obstacle-aware lattice parameters
+lane_change_bias: 0.8
+d_max_lane_multiple: 1.2
+ego_radius: 1.15
+oth_radius: 1.15
+proximity_cost_weight: 0.4
+proximity_threshold: 8.0

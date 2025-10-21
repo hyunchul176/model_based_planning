@@ -1,0 +1,5 @@
+wheel_base: 2.85
+steer_limit_deg: 70.0
+steer_rate_degps: 120.0
+max_throttle: 1.0
+max_brake: 1.0

@@ -1,0 +1,12 @@
+idm:
+  v0: 12.0
+  a_max: 1.2
+  b: 2.5
+  T: 1.6
+  s0: 4.5
+  delta: 4.0
+mobil:
+  polite: 0.3
+  a_thr: 0.05
+  b_safe: 3.0
+v_ref: 12.0

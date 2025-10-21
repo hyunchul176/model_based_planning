@@ -1,0 +1,220 @@
+
+# Obstacle-aware lattice patchset (apply from repo root)
+# Save this file as 0001-obstacle-aware-lattice.patch and run:
+#   git checkout -b feat/obstacle-aware-lattice
+#   git am 0001-obstacle-aware-lattice.patch
+# Or split the individual diffs and git apply them in order.
+
+*** Begin Patch
+*** Update File: planning/lattices.py
+@@
+-def sample_lattice(d0, s0, v0, cfg):
+-    """
+-    Samples end states in Frenet (s,d) over horizon T and returns candidate polynomials.
+-    Expects cfg to contain: T, Ns, Nd, d_max, s_dot_target, etc.
+-    """
++def sample_lattice(d0, s0, v0, cfg):
++    """
++    Samples end states in Frenet (s,d) over horizon T and returns candidate polynomials.
++    Now centers lateral samples around cfg.get('d_center', d0) (to reflect behavior intent)
++    and uses cfg['d_max'] verbatim (no hardcoded 0.45 * lane width).
++    Expects cfg to contain: T, Ns, Nd, d_max, s_dot_target, etc.
++    """
+@@
+-    d_max = cfg.get("d_max", 1.5)  # [m] previous code clamped to ~0.45 * LANE_WIDTH elsewhere
+-    d_samples = np.linspace(d0 - d_max, d0 + d_max, Nd)
++    # Center/bounds for lateral sampling
++    d_center = cfg.get("d_center", d0)
++    d_max = float(cfg.get("d_max", 1.5))
++    d_samples = np.linspace(d_center - d_max, d_center + d_max, Nd)
+*** End Patch
+
+*** Begin Patch
+*** Update File: planning/collision.py
+@@
++import numpy as np
++
++def any_point_collides_sd(s_arr, d_arr, others_sd, ego_radius=1.1, oth_radius=1.1):
++    """
++    Returns True if any (s_i, d_i) along the ego trajectory collides with any obstacle
++    represented in Frenet coordinates. This avoids dependency on xy conversion.
++
++    s_arr, d_arr: arrays (lists/np arrays) of candidate trajectory samples in Frenet.
++    others_sd: iterable of (s, d) obstacle positions (use current tick snapshot or short-horizon prediction if available).
++    """
++    if s_arr is None or d_arr is None or len(s_arr) == 0 or not others_sd:
++        return False
++    s_arr = np.asarray(s_arr, dtype=float)
++    d_arr = np.asarray(d_arr, dtype=float)
++    rsum2 = (float(ego_radius) + float(oth_radius)) ** 2
++    for os, od in others_sd:
++        ds = s_arr - float(os)
++        dd = d_arr - float(od)
++        if np.any(ds*ds + dd*dd <= rsum2):
++            return True
++    return False
++
++def min_clearance_sd(s_arr, d_arr, others_sd):
++    """Return minimum Euclidean distance in (s,d) to the set of obstacles."
++    if s_arr is None or d_arr is None or len(s_arr) == 0 or not others_sd:
++        return np.inf
++    s_arr = np.asarray(s_arr, dtype=float)
++    d_arr = np.asarray(d_arr, dtype=float)
++    dmin = np.inf
++    for os, od in others_sd:
++        ds = s_arr - float(os)
++        dd = d_arr - float(od)
++        dmin = min(dmin, float(np.min(np.hypot(ds, dd))))
++    return dmin
+*** End Patch
+
+*** Begin Patch
+*** Update File: planning/local_planner.py
+@@
+-from .lattices import sample_lattice
+-from .constraints import filter_hard
+-from .cost import path_cost
++from .lattices import sample_lattice
++from .constraints import filter_hard
++from .cost import path_cost
++from . import collision as collision_mod
++import numpy as np
+@@
+-def plan_local(ego_sd, ego_v, cfg, ref_spline, corridor=None, debug=False):
++def plan_local(ego_sd, ego_v, cfg, ref_spline, corridor=None, debug=False,
++               others_sd=None, ego_radius=1.15, oth_radius=1.15,
++               proximity_cost_weight=None, proximity_threshold=None):
+     """
+     Plans local lattice trajectories around the reference spline.
+     Returns: (best_idx, best_traj, costs, candidates)
+     """
+@@
+-    candidates = sample_lattice(d0=ego_sd[1], s0=ego_sd[0], v0=ego_v, cfg=cfg)
++    candidates = sample_lattice(d0=ego_sd[1], s0=ego_sd[0], v0=ego_v, cfg=cfg)
+@@
+-    # filter hard constraints (v/a/jerk/kappa, corridor, etc.)
+-    candidates = filter_hard(candidates, cfg, corridor=corridor, ref_spline=ref_spline)
++    # filter hard constraints (v/a/jerk/kappa, corridor, etc.)
++    candidates = filter_hard(candidates, cfg, corridor=corridor, ref_spline=ref_spline)
++
++    # --- NEW: obstacle collision cull in Frenet (sd) space ---
++    if others_sd:
++        survivors = []
++        for tr in candidates:
++            s_arr = tr.get("s", [])
++            d_arr = tr.get("d", [])
++            collided = collision_mod.any_point_collides_sd(s_arr, d_arr, others_sd,
++                                                           ego_radius=ego_radius,
++                                                           oth_radius=oth_radius)
++            if not collided:
++                survivors.append(tr)
++        candidates = survivors
+@@
+-    # cost evaluation (smoothness, curvature, progress, lateral offset, ...)
+-    costs = [path_cost(tr, cfg) for tr in candidates]
++    # base cost (smoothness, curvature, progress, lateral offset, ...)
++    costs = [path_cost(tr, cfg) for tr in candidates]
++
++    # --- OPTIONAL: proximity cost in (s,d) to encourage clearance ---
++    if others_sd and candidates:
++        w = proximity_cost_weight if proximity_cost_weight is not None else float(cfg.get("proximity_cost_weight", 0.0))
++        thr = proximity_threshold if proximity_threshold is not None else float(cfg.get("proximity_threshold", 7.5))
++        if w > 0.0:
++            def prox_penalty(tr):
++                s_arr = np.asarray(tr.get("s", []), dtype=float)
++                d_arr = np.asarray(tr.get("d", []), dtype=float)
++                pen = 0.0
++                for os, od in others_sd:
++                    dmin = float(np.min(np.hypot(s_arr - float(os), d_arr - float(od)))) if len(s_arr) else np.inf
++                    if dmin < thr:
++                        pen += (thr - dmin) / max(thr, 1e-3)
++                return w * pen
++            costs = [c + prox_penalty(tr) for c, tr in zip(costs, candidates)]
+@@
+     if not candidates:
+         return -1, None, [], []
+@@
+     best_idx = int(np.argmin(costs))
+     best_traj = candidates[best_idx]
+     return best_idx, best_traj, costs, candidates
+*** End Patch
+
+*** Begin Patch
+*** Update File: integration/main_agent.py
+@@
+-LANE_WIDTH_DEFAULT = 3.5
++LANE_WIDTH_DEFAULT = 3.5
+@@
+-# planner cfg
+-cfg_planner = cfgs["planner"].copy()
+-# old: cfg_planner["d_max"] = 0.45 * LANE_WIDTH
++# planner cfg
++cfg_planner = cfgs["planner"].copy()
++
++# 1) lane width from CARLA waypoint when available
++lane_width = LANE_WIDTH_DEFAULT
++try:
++    wp = self._map.get_waypoint(self._ego.get_transform().location, project_to_road=True, lane_type=carla.LaneType.Driving)
++    if wp and wp.lane_width and wp.lane_width > 0.1:
++        lane_width = float(wp.lane_width)
++except Exception:
++    pass
++
++# 2) behavior-to-planner bias (towards target lane center)
++target_lane = getattr(behavior_out, "target_lane", 0)
++target_d = float(target_lane) * lane_width
++d0 = float(ego_sd[1])
++lane_change_bias = float(cfg_planner.get("lane_change_bias", 0.8))  # 0~1
++d_center = d0 + lane_change_bias * (target_d - d0)
++
++# 3) widen lateral sampling to allow actual lane change
++lane_multiple = float(cfg_planner.get("d_max_lane_multiple", 1.2))  # reach ≥1 lane center
++cfg_planner["d_center"] = d_center
++cfg_planner["d_max"] = lane_multiple * lane_width
++
++# 4) pass proximity/collision knobs if present
++cfg_planner.setdefault("proximity_cost_weight", cfgs["planner"].get("proximity_cost_weight", 0.0))
++cfg_planner.setdefault("proximity_threshold", cfgs["planner"].get("proximity_threshold", 7.5))
+@@
+-# call local planner
+-best_idx, best_traj, costs, cands = plan_local(ego_sd, ego_v, cfg_planner, ref_spline,
+-                                               corridor=preview_corridor, debug=draw_debug)
++# Build others in Frenet (s,d). If you already compute (s,d) for behavior, reuse that list.
++others_sd = []
++try:
++    # Example: if you store projected (s,d) per surrounding actor each tick
++    for veh in self._surrounding:  # adapt to your container name
++        sd = self._project_to_frenet(ref_spline, veh.get_transform().location)  # replace with your existing helper
++        if sd is not None:
++            others_sd.append((float(sd[0]), float(sd[1])))
++except Exception:
++    pass
++
++# call local planner with obstacles in Frenet space
++best_idx, best_traj, costs, cands = plan_local(
++    ego_sd, ego_v, cfg_planner, ref_spline,
++    corridor=preview_corridor, debug=draw_debug,
++    others_sd=others_sd,
++    ego_radius=cfgs["planner"].get("ego_radius", 1.15),
++    oth_radius=cfgs["planner"].get("oth_radius", 1.15),
++)
+@@
+-# draw lattice debug as before; will now reflect obstacle culling & bias
++# draw lattice debug as before; now reflects obstacle culling & lane-change bias
+*** End Patch
+
+*** Begin Patch
+*** Update File: configs/planner.yaml
+@@
++# --- Obstacle & lane-change aware sampling (new fields) ---
++# center of lateral samples: d_center = d0 + lane_change_bias * (target_d - d0)
++lane_change_bias: 0.8          # [0..1] how strongly to bias samples toward target lane
++d_max_lane_multiple: 1.2       # d_max = 1.2 * lane_width (reach next lane center)
++
++# collision/proximity knobs (used by planning.local_planner)
++ego_radius: 1.15               # [m] collision check radius for ego
++oth_radius: 1.15               # [m] collision check radius for obstacles
++proximity_cost_weight: 0.4     # 0.0 disables proximity cost
++proximity_threshold: 8.0       # [m] add cost if closer than this to any obstacle
+*** End Patch
+
