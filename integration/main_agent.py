@@ -120,8 +120,6 @@ def run_agent(seconds: float = 60.0,
         behavior_cfg: BehaviorConfig = preset.behavior_cfg
         limits = SupervisorLimits()
         limits.v_max = max(getattr(limits, "v_max", 20.0), behavior_cfg.v_ref)
-            print("[main_agent] Global route options provided but not used in this mode.")
-
         t_end = None if seconds < 0 else (time.time() + seconds)
         t_next = 0.0
         lane_idx = 1

@@ -1,0 +1,63 @@
+From 542d9df613bc0692554061b584f63a2742c2933b Mon Sep 17 00:00:00 2001
+From: Patch Bot <devnull@example.com>
+Date: Tue, 21 Oct 2025 05:01:15 +0000
+Subject: [PATCH] chore: remove broken navigation flags and code paths from
+ main_agent
+
+---
+ integration/main_agent.py | 18 ------------------
+ 1 file changed, 18 deletions(-)
+
+diff --git a/integration/main_agent.py b/integration/main_agent.py
+index 2e2a892..e98a4be 100644
+--- a/integration/main_agent.py
++++ b/integration/main_agent.py
+@@ -94,12 +94,6 @@ def run_agent(seconds: float = 60.0,
+               driving_style: str = "normal",
+               passive_clock: bool = False,
+               follow_toggle_stdin: bool = False,
+-              nav_start: str | None = None,
+-              nav_goal: str | None = None,
+-              route_checkpoints: str | None = None,
+-              teleport_to_start: bool = False,
+-              draw_route: bool = False,
+-              nav_mode: str = "corridor",
+               draw_debug_lines: bool = False,  # ★ 기본 OFF (밝기 제거)
+               draw_lattice_debug: bool = False # ★ 기본 OFF (원하면 True로)
+               ):
+@@ -125,9 +119,6 @@ def run_agent(seconds: float = 60.0,
+         behavior_cfg: BehaviorConfig = preset.behavior_cfg
+         limits = SupervisorLimits()
+         limits.v_max = max(getattr(limits, "v_max", 20.0), behavior_cfg.v_ref)
+-
+-        # (글로벌 네비게이션은 사용하지 않음)
+-        if route_checkpoints or (nav_start and nav_goal):
+             print("[main_agent] Global route options provided but not used in this mode.")
+ 
+         t_end = None if seconds < 0 else (time.time() + seconds)
+@@ -292,12 +283,6 @@ def main():
+     p.add_argument("--log_every", type=float, default=1.0)
+     p.add_argument("--driving_style", choices=["conservative", "normal", "aggressive"], default="normal")
+     p.add_argument("--passive_clock", action="store_true")
+-    p.add_argument("--nav_start", default=None)
+-    p.add_argument("--nav_goal", default=None)
+-    p.add_argument("--teleport_to_start", action="store_true")
+-    p.add_argument("--route_checkpoints", default=None)
+-    p.add_argument("--no_draw_route", action="store_true")
+-    p.add_argument("--nav_mode", choices=["corridor", "follow_route"], default="corridor")
+     # 디버그 라인/래티스 시각화 플래그 (기본 OFF)
+     p.add_argument("--draw_debug_lines", action="store_true")
+     p.add_argument("--draw_lattice_debug", action="store_true")
+@@ -307,9 +292,6 @@ def main():
+               spectator_follow=a.spectator_follow, log_every=a.log_every,
+               driving_style=a.driving_style, passive_clock=a.passive_clock,
+               follow_toggle_stdin=a.follow_toggle_stdin,
+-              nav_start=a.nav_start, nav_goal=a.nav_goal, teleport_to_start=a.teleport_to_start,
+-              route_checkpoints=a.route_checkpoints,
+-              draw_route=(not a.no_draw_route), nav_mode=a.nav_mode,
+               draw_debug_lines=a.draw_debug_lines,
+               draw_lattice_debug=a.draw_lattice_debug)
+ 
+-- 
+2.39.2
+

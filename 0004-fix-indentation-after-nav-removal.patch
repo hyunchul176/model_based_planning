@@ -1,0 +1,27 @@
+From ba4a3ff0a0d37590a495cf18e557f408483e8a05 Mon Sep 17 00:00:00 2001
+From: Patch Bot <devnull@example.com>
+Date: Tue, 21 Oct 2025 05:07:10 +0000
+Subject: [PATCH] fix: remove leftover navigation print/if causing
+ IndentationError
+
+---
+ integration/main_agent.py | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/integration/main_agent.py b/integration/main_agent.py
+index 2e2a892..d86ffc8 100644
+--- a/integration/main_agent.py
++++ b/integration/main_agent.py
+@@ -127,9 +127,6 @@ def run_agent(seconds: float = 60.0,
+         limits.v_max = max(getattr(limits, "v_max", 20.0), behavior_cfg.v_ref)
+ 
+         # (글로벌 네비게이션은 사용하지 않음)
+-        if route_checkpoints or (nav_start and nav_goal):
+-            print("[main_agent] Global route options provided but not used in this mode.")
+-
+         t_end = None if seconds < 0 else (time.time() + seconds)
+         t_next = 0.0
+         lane_idx = 1
+-- 
+2.39.2
+
