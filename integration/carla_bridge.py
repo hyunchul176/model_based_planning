@@ -7,6 +7,7 @@ except Exception:
     carla = None
 
 from core.types import EgoState
+from integration.spawn_utils import resolve_spawn
 
 @dataclass
 class BridgeConfig:
@@ -14,6 +15,7 @@ class BridgeConfig:
     port: int = 2000
     town: str | None = None
     tm_port: int = 8000
+    spawn_spec: str | None = None
     fixed_delta: float = 0.05
 
 class CarlaBridge:
@@ -51,8 +53,16 @@ class CarlaBridge:
             self.ego = actors[0]
             return
         bp = self.world.get_blueprint_library().filter("vehicle.*model3")[0]
-        spawn = self.map.get_spawn_points()[0]
-        self.ego = self.world.try_spawn_actor(bp, spawn)
+        spawn_tf = None
+        if self.cfg.spawn_spec:
+            try:
+                tf = resolve_spawn(self.world, self.cfg.spawn_spec)
+                spawn_tf = tf
+            except Exception:
+                spawn_tf = None
+        if spawn_tf is None:
+            spawn_tf = self.map.get_spawn_points()[0]
+        self.ego = self.world.try_spawn_actor(bp, spawn_tf)
         if self.ego is None:
             raise RuntimeError("Failed to spawn ego")
 

@@ -86,6 +86,7 @@ def _gather_others(world, ego_actor, world_map, radius: float = 120.0):
 
 # ---------- main loop ----------
 def run_agent(seconds: float = 60.0,
+              spawn_spec: str | None = None,
               host: str = "127.0.0.1",
               port: int = 2000,
               town: str | None = None,
@@ -111,7 +112,7 @@ def run_agent(seconds: float = 60.0,
     preset = get_preset(driving_style)
     apply_cost_weights(preset.cost_weights)
 
-    cfg = BridgeConfig(host=host, port=port, town=town)
+    cfg = BridgeConfig(host=host, port=port, town=town, spawn_spec=spawn_spec)
     bridge = CarlaBridge(cfg)
     bridge.connect()
 
@@ -283,6 +284,7 @@ def run_agent(seconds: float = 60.0,
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--spawn", help='스폰 위치 지정: "idx:12" 또는 "xy:x,y[,yaw]"', default=None)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=2000)
     p.add_argument("--town", default=None)
@@ -303,7 +305,12 @@ def main():
     p.add_argument("--draw_lattice_debug", action="store_true")
     a = p.parse_args()
 
-    run_agent(seconds=a.seconds, host=a.host, port=a.port, town=a.town,
+    # 사용자가 'x,y' 형태로 주면 'xy:x,y'로 보정
+    spawn_spec = a.spawn
+    if spawn_spec and (':' not in spawn_spec):
+        spawn_spec = f"xy:{spawn_spec}"
+
+    run_agent(seconds=a.seconds, spawn_spec=spawn_spec, host=a.host, port=a.port, town=a.town,
               spectator_follow=a.spectator_follow, log_every=a.log_every,
               driving_style=a.driving_style, passive_clock=a.passive_clock,
               follow_toggle_stdin=a.follow_toggle_stdin,
