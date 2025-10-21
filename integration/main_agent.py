@@ -7,9 +7,11 @@ import sys
 import select
 import signal
 import numpy as np
-from typing import Tuple
+import random
+from typing import Tuple, List
 
 from integration.carla_bridge import CarlaBridge, BridgeConfig, carla
+from integration.autonomous_vehicle import AutonomousVehicle
 
 from control.controller_node import ControllerNode
 from planning.local_planner import plan_local
@@ -84,6 +86,128 @@ def _gather_others(world, ego_actor, world_map, radius: float = 120.0):
     return others
 
 
+def _spawn_surrounding_vehicles(bridge: CarlaBridge,
+                                num_vehicles: int,
+                                preset) -> List[AutonomousVehicle]:
+    """
+    Spawn surrounding vehicles around the ego vehicle.
+
+    Args:
+        bridge: CARLA bridge with ego vehicle already spawned
+        num_vehicles: Number of vehicles to spawn
+        preset: Behavior preset for the vehicles
+
+    Returns:
+        List of AutonomousVehicle instances
+    """
+    if num_vehicles <= 0:
+        return []
+
+    surrounding_vehicles = []
+    ego_tf = bridge.ego.get_transform()
+    ego_wp = bridge.map.get_waypoint(
+        ego_tf.location,
+        project_to_road=True,
+        lane_type=carla.LaneType.Driving
+    )
+
+    if not ego_wp:
+        print("[WARN] Could not find waypoint for ego vehicle")
+        return []
+
+    # Define spawn configurations: (lane_delta, distance_offset)
+    # lane_delta: +1 = left, -1 = right, 0 = same lane
+    # distance_offset: >0 = ahead, <0 = behind
+    spawn_configs = [
+        (0, 40.0),   # Same lane, ahead
+        (+1, 50.0),  # Left lane, ahead
+        (-1, 50.0),  # Right lane, ahead
+        (0, -30.0),  # Same lane, behind
+        (+1, -40.0), # Left lane, behind
+        (-1, -40.0), # Right lane, behind
+        (0, 80.0),   # Same lane, far ahead
+        (+1, 90.0),  # Left lane, far ahead
+        (-1, 90.0),  # Right lane, far ahead
+        (0, -60.0),  # Same lane, far behind
+    ]
+
+    bp_lib = bridge.world.get_blueprint_library()
+    # Use variety of vehicle models
+    vehicle_models = [
+        "vehicle.audi.a2",
+        "vehicle.audi.tt",
+        "vehicle.bmw.grandtourer",
+        "vehicle.chevrolet.impala",
+        "vehicle.dodge.charger_2020",
+        "vehicle.toyota.prius",
+    ]
+
+    for i in range(min(num_vehicles, len(spawn_configs))):
+        lane_delta, s_offset = spawn_configs[i]
+
+        try:
+            # Get target waypoint
+            target_wp = ego_wp
+
+            # Shift to target lane
+            for _ in range(abs(lane_delta)):
+                next_wp = target_wp.get_left_lane() if lane_delta > 0 else target_wp.get_right_lane()
+                if not next_wp or next_wp.lane_type != carla.LaneType.Driving:
+                    break
+                target_wp = next_wp
+
+            # Move along the lane
+            dist = max(5.0, abs(s_offset))
+            if s_offset >= 0:
+                wps = target_wp.next(dist)
+            else:
+                wps = target_wp.previous(dist)
+
+            if not wps:
+                continue
+
+            spawn_wp = wps[0]
+            spawn_tf = carla.Transform(
+                spawn_wp.transform.location,
+                spawn_wp.transform.rotation
+            )
+            spawn_tf.location.z += 1.2  # Lift up slightly to avoid collision
+
+            # Select vehicle blueprint
+            model = vehicle_models[i % len(vehicle_models)]
+            bp = bp_lib.filter(model)[0] if bp_lib.filter(model) else bp_lib.filter("vehicle.*")[0]
+
+            # Spawn vehicle
+            actor = bridge.world.try_spawn_actor(bp, spawn_tf)
+
+            if actor:
+                actor.set_autopilot(False)  # Disable autopilot
+
+                # Determine initial lane index
+                lane_idx = 1 + lane_delta  # 0=right, 1=center, 2=left
+                lane_idx = max(0, min(2, lane_idx))  # Clamp to valid range
+
+                # Create autonomous vehicle
+                auto_vehicle = AutonomousVehicle(
+                    actor=actor,
+                    preset=preset,
+                    initial_lane_idx=lane_idx,
+                    is_ego=False
+                )
+                surrounding_vehicles.append(auto_vehicle)
+                print(f"[spawn] Vehicle {i+1}/{num_vehicles} spawned at lane_delta={lane_delta}, offset={s_offset:.1f}m")
+
+                # Small delay to avoid spawn collisions
+                time.sleep(0.02)
+
+        except Exception as e:
+            print(f"[WARN] Failed to spawn vehicle {i+1}: {e}")
+            continue
+
+    print(f"[spawn] Successfully spawned {len(surrounding_vehicles)}/{num_vehicles} surrounding vehicles")
+    return surrounding_vehicles
+
+
 # ---------- main loop ----------
 def run_agent(seconds: float = 60.0,
               spawn_spec: str | None = None,
@@ -96,13 +220,13 @@ def run_agent(seconds: float = 60.0,
               passive_clock: bool = False,
               follow_toggle_stdin: bool = False,
               draw_debug_lines: bool = False,  # ★ 기본 OFF (밝기 제거)
-              draw_lattice_debug: bool = False # ★ 기본 OFF (원하면 True로)
+              draw_lattice_debug: bool = False, # ★ 기본 OFF (원하면 True로)
+              num_surrounding: int = 0  # Number of surrounding vehicles with model-based control
               ):
     if carla is None:
         print("[main_agent] CARLA not available.")
         return
 
-    driving_style = "normal"
     preset = get_preset(driving_style)
     apply_cost_weights(preset.cost_weights)
 
@@ -110,20 +234,37 @@ def run_agent(seconds: float = 60.0,
     bridge = CarlaBridge(cfg)
     bridge.connect()
 
+    # Seed for reproducibility
+    random.seed(42)
+
     try:
         bridge.ensure_ego()
+
+        # Create ego autonomous vehicle
+        ego_vehicle = AutonomousVehicle(
+            actor=bridge.ego,
+            preset=preset,
+            initial_lane_idx=1,
+            is_ego=True
+        )
+
+        # Spawn surrounding vehicles with model-based control
+        surrounding_vehicles = _spawn_surrounding_vehicles(bridge, num_surrounding, preset)
+        all_autonomous = [ego_vehicle] + surrounding_vehicles
+
+        print(f"[main_agent] Running with {len(all_autonomous)} autonomous vehicles "
+              f"(1 ego + {len(surrounding_vehicles)} surrounding)")
 
         follow_on = bool(spectator_follow)
         bridge.set_spectator_follow(follow_on)
 
-        ctrl = ControllerNode()
-        behavior_cfg: BehaviorConfig = preset.behavior_cfg
-        limits = SupervisorLimits()
-        limits.v_max = max(getattr(limits, "v_max", 20.0), behavior_cfg.v_ref)
         t_end = None if seconds < 0 else (time.time() + seconds)
         t_next = 0.0
-        lane_idx = 1
-        empty_local_cnt = 0
+        loop_cnt = 0
+
+        # Get all vehicle actors for collision detection
+        def get_all_vehicle_actors():
+            return bridge.world.get_actors().filter("vehicle.*")
 
         while True:
             loop_t0 = time.time()
@@ -131,144 +272,87 @@ def run_agent(seconds: float = 60.0,
                 print("[main_agent] Reached time limit, exiting.")
                 break
 
-            st = bridge.get_state()
-            ego_tf = bridge.ego.get_transform()
+            loop_cnt += 1
+
             if follow_on:
                 bridge.update_spectator_follow()
 
-            # === 로컬 플래닝 (Ref centerline 기반) ===
-            used_mode = "lattice"
-            wx, wy, hd = [], [], []
+            # Get all vehicle actors for each agent to detect
+            all_vehicle_actors = list(get_all_vehicle_actors())
 
-            try:
-                # 1) ref centerline 생성
-                ref_center = build_ref_centerline_ahead(bridge.world, ego_tf, horizon_m=60.0, ds=0.5)
+            # Plan and control for ALL autonomous vehicles
+            for vehicle in all_autonomous:
+                try:
+                    result = vehicle.plan_and_control(
+                        world=bridge.world,
+                        world_map=bridge.map,
+                        all_vehicles=all_vehicle_actors,
+                        dt=cfg.fixed_delta,
+                        horizon_m=60.0,
+                        draw_lattice_debug=draw_lattice_debug  # Draw for all vehicles
+                    )
 
-                # 2) 에고를 ref에 정사영 → (s_e, d_e), d_e 부호 포함(좌 + / 우 -)
-                s_e, d_e = project_xy_to_ref_sd(ref_center, st.x, st.y)
+                    # Apply control
+                    vehicle.apply_control(
+                        result['steer'],
+                        result['throttle'],
+                        result['brake']
+                    )
 
-                # 3) d0 = 현재 lateral 오프셋(d_e)로 설정 (옆 차선/벽으로 튀는 현상 방지)
-                d0 = float(d_e)
-
-                # 4) lattice 계획
-                limits = SupervisorLimits()
-                limits.v_max = float(max(behavior_cfg.v_ref, 6.0))
-                # --- gather others & early behavior to bias lateral sampling ---
-                others = _gather_others(bridge.world, bridge.ego, bridge.map)
-                ego_frenet = Vehicle(s=0.0, d=lane_idx * LANE_WIDTH, v=st.v)
-                _beh_tmp = plan_behavior(ego_frenet, lane_idx, others, behavior_cfg)
-                lane_idx = int(_beh_tmp["target_lane"])
-                v_ref_beh = float(_beh_tmp["v_ref"])
-
-                best_idx, best_traj, costs, candidates = plan_local(
-                    s0=0.0, v0=st.v, a0=0.0, d0=d0,
-                    cfg_planner=dict(T=3.0, Ns=8, Nd=7, d_max=1.2 * LANE_WIDTH, d_center=(d0 + 0.8*((lane_idx*LANE_WIDTH) - d0)), proximity_cost_weight=0.4, proximity_threshold=8.0),  # 좌/우 범위를 차선폭의 45%로 축소
-                    limits=dict(v_max=limits.v_max, a_max=limits.a_max,
-                                j_max=limits.j_max, kappa_max=limits.kappa_max),
-                    weights=dict(w_smooth=1.0, w_kappa=1.0,
-                                 w_progress=-1.0, w_lateral=0.2),
-                    ref_centerline=ref_center,
-                    others_sd=[(o.s, o.d) for o in others],
-                    ego_radius=1.15, oth_radius=1.15
-                )
-
-                if best_traj is None:
-                    # 5) fallback: 직진
-                    fwd = np.array([math.cos(st.yaw), math.sin(st.yaw)])
-                    base = np.array([st.x, st.y])
-                    pts = [base + i * 2.0 * fwd for i in range(1, 41)]
-                    wx = [p[0] for p in pts]
-                    wy = [p[1] for p in pts]
-                    hd = [st.yaw for _ in wx]
-                    empty_local_cnt += 1
-                    used_mode = "straight-fallback"
-                    candidates = []
-                    best_idx = -1
-                else:
-                    # 6) 로컬 플래너가 채운 x,y,yaw를 그대로 사용 (재변환 금지)
-                    wx = list(best_traj.get("x", []))
-                    wy = list(best_traj.get("y", []))
-                    hd = list(best_traj.get("yaw", []))
-                    if not hd or len(hd) != len(wx):
-                        if len(wx) >= 2:
-                            hd = [math.atan2(wy[i+1] - wy[i], wx[i+1] - wx[i]) for i in range(len(wx) - 1)]
-                            hd.append(hd[-1])
-                        else:
-                            hd = [st.yaw for _ in wx]
-                    empty_local_cnt = 0
-
-                    # 7) (옵션) lattice 후보/최적 시각화 — 기본 OFF (밝기 제거)
-                    if draw_lattice_debug and draw_lattice is not None:
+                    # Optional: draw debug lines for ego vehicle
+                    if vehicle.is_ego and draw_debug_lines:
                         try:
-                            # carla_viz.py 내부 색상/알파를 충분히 낮게 설정해둔 버전 사용 권장
-                            draw_lattice(bridge.world, ego_tf, candidates, best_idx, life_time=0.8)
+                            dbg = bridge.world.debug
+                            wx, wy = result['wx'], result['wy']
+                            col_line = carla.Color(10, 15, 10, 6)
+                            for i in range(len(wx) - 1):
+                                a = carla.Location(x=float(wx[i]), y=float(wy[i]), z=1.0)
+                                b = carla.Location(x=float(wx[i+1]), y=float(wy[i+1]), z=1.0)
+                                dbg.draw_line(a, b, thickness=0.012, color=col_line, life_time=0.8)
                         except Exception:
                             pass
 
-            except Exception as e:
-                print(f"[WARN] planning error: {e}")
-                used_mode = "straight-fallback"
-                fwd = np.array([math.cos(st.yaw), math.sin(st.yaw)])
-                base = np.array([st.x, st.y])
-                pts = [base + i * 2.0 * fwd for i in range(1, 41)]
-                wx = [p[0] for p in pts]
-                wy = [p[1] for p in pts]
-                hd = [st.yaw for _ in wx]
-                empty_local_cnt += 1
+                except Exception as e:
+                    if vehicle.is_ego:
+                        print(f"[ERROR] Ego vehicle planning/control failed: {e}")
+                    # Continue even if one vehicle fails
+                    continue
 
-            # === (옵션) 디버그 라인 — 기본 OFF (밝기 제거)
-            if draw_debug_lines:
-                try:
-                    dbg = bridge.world.debug
-                    # 매우 어둡고 얇게, 깜빡임 줄이기
-                    col_line = carla.Color(10, 15, 10, 6)  # 저채도/낮은 알파
-                    col_text = carla.Color(20, 30, 20, 8)
-                    for i in range(len(wx) - 1):
-                        a = carla.Location(x=float(wx[i]), y=float(wy[i]), z=1.0)
-                        b = carla.Location(x=float(wx[i+1]), y=float(wy[i+1]), z=1.0)
-                        dbg.draw_line(a, b, thickness=0.012, color=col_line, life_time=0.8)
-                    dbg.draw_string(ego_tf.location + carla.Location(z=1.8),
-                                    f"{used_mode}", color=col_text, life_time=0.8)
-                except Exception:
-                    pass
-
-            # === 행동 계획 & 제어 ===
-            others = _gather_others(bridge.world, bridge.ego, bridge.map)
-            ego_frenet = Vehicle(s=0.0, d=lane_idx * LANE_WIDTH, v=st.v)
-            beh = plan_behavior(ego_frenet, lane_idx, others, behavior_cfg)
-            lane_idx = int(beh["target_lane"])
-            v_ref_beh = float(beh["v_ref"])
-
-            kappa_max = _curvature_from_path(wx, wy)
-            v_cap_curve = (preset.a_lat_max / (kappa_max + 1e-3)) ** 0.5
-            v_ref = float(min(v_ref_beh, behavior_cfg.v_ref, v_cap_curve))
-
-            # 안전 보조(선택) — 내부 스코어링만
-            _idx, _best, _costs = select_best_safe(ego_frenet, lane_idx, others, behavior_cfg, limits)
-
-            cmds = ctrl.step(cfg.fixed_delta, st,
-                             np.array(wx), np.array(wy), np.array(hd), v_ref)
-
-            bridge.apply_control(cmds["steer"], cmds["throttle"], cmds["brake"])
-
+            # Tick simulation ONCE after all vehicles have been controlled
             if passive_clock:
                 bridge.world.wait_for_tick()
             else:
                 bridge.tick()
 
+            # Logging
             if log_every and time.time() >= t_next:
-                print(f"[agent:{driving_style}] mode={used_mode} nwx={len(wx)} "
-                      f"v={st.v:.2f} v_ref={v_ref:.2f} lane={lane_idx} "
-                      f"kappa={kappa_max:.3f} empty_fallback_cnt={empty_local_cnt}")
+                ego_st = ego_vehicle.get_state()
+                print(f"[agent:{driving_style}] loop={loop_cnt} "
+                      f"total_vehicles={len(all_autonomous)} "
+                      f"ego_v={ego_st.v:.2f} "
+                      f"ego_mode={ego_vehicle.last_mode} "
+                      f"ego_lane={ego_vehicle.lane_idx} "
+                      f"ego_empty_cnt={ego_vehicle.empty_local_cnt}")
                 t_next = time.time() + log_every
 
+            # Sleep to maintain real-time pacing
             elapsed = time.time() - loop_t0
-            sleep = max(0.0, bridge.cfg.fixed_delta - elapsed)
+            sleep = max(0.0, cfg.fixed_delta - elapsed)
             if sleep > 0:
                 time.sleep(sleep)
 
     finally:
         bridge.teardown()
+
+
+# REMOVE OLD LOOP CODE - keeping only the structure above
+def _old_run_agent_backup():
+    """
+    This is the old single-vehicle loop code, kept for reference.
+    The new multi-vehicle loop is implemented above.
+    """
+    pass
+    # Old code removed - see git history if needed
 
 
 def main():
@@ -286,6 +370,9 @@ def main():
     # 디버그 라인/래티스 시각화 플래그 (기본 OFF)
     p.add_argument("--draw_debug_lines", action="store_true")
     p.add_argument("--draw_lattice_debug", action="store_true")
+    # NEW: Number of surrounding vehicles
+    p.add_argument("--num_surrounding", type=int, default=0,
+                   help="Number of surrounding vehicles to spawn with model-based control (default: 0)")
     a = p.parse_args()
 
     # 사용자가 'x,y' 형태로 주면 'xy:x,y'로 보정
@@ -298,7 +385,8 @@ def main():
               driving_style=a.driving_style, passive_clock=a.passive_clock,
               follow_toggle_stdin=a.follow_toggle_stdin,
               draw_debug_lines=a.draw_debug_lines,
-              draw_lattice_debug=a.draw_lattice_debug)
+              draw_lattice_debug=a.draw_lattice_debug,
+              num_surrounding=a.num_surrounding)
 
 
 if __name__ == "__main__":
